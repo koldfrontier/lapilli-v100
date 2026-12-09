@@ -1,0 +1,43 @@
+{
+  "submitter": "koldfrontier",
+  "date": "2026-12-09",
+  "commit": "e684ba1764",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "Tesla V100-PCIE-32GB",
+      "vram_gib": 32,
+      "power_w": 250,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 12.3
+    },
+    {
+      "name": "Tesla PG500-216",
+      "vram_gib": 32,
+      "power_w": 250,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 12.3
+    }
+  ],
+  "ram_gib": 184,
+  "cpu": "Intel Xeon Gold 6138, 40 cores",
+  "ram_gbps": 40.4,
+  "os": "Linux",
+  "quant": "Swift-1.5-abliterated-Q5_K_M",
+  "kv": "int8",
+  "prefill_16k_tps": 1569.9,
+  "prefill_64k_tps": 2212.8,
+  "decode_tps": 128.1,
+  "decode_conv_tps": 89.3,
+  "decode_struct_tps": 153.5,
+  "decode_prose_tps": 78.9,
+  "accept_conv_pct": 68.5,
+  "accept_struct_pct": 93.2,
+  "accept_prose_pct": 61.4,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "Pack: https://huggingface.co/koldfrontier/qwen38-flash-next-swift15-abliterated-q5km-basalt (down experts Q5_1). Lapilli v0.11, CUDA 12.8, P2P on (byte-exact tested)."
+}
