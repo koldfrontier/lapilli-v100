@@ -148,6 +148,11 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (stream2_) {
+        cudaSetDevice(m_.second_dev());
+        cudaStreamSynchronize(stream2_);
+        cudaSetDevice(0);
+    }
     delete prompt_;
     m_.set_prompt(nullptr);
     for (cudaEvent_t& e : stage_ev_)
@@ -157,9 +162,30 @@ Session::~Session() {
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     if (stream_) cudaStreamDestroy(stream_);
+    if (ev_out_) cudaEventDestroy(ev_out_);
+    if (ev_in_) cudaEventDestroy(ev_in_);
+    if (stream2_) {
+        cudaSetDevice(m_.second_dev());
+        for (void* p : bufs1_) cudaFree(p);
+        cudaStreamDestroy(stream2_);
+        cudaSetDevice(0);
+    }
 }
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
+
+// (Lapilli, V100 split) the second card's buffers: taken on its device, then back to the main card
+void* Session::alloc1(size_t bytes, bool& ok) {
+    if (!ok) return nullptr;
+    if (cudaSetDevice(m_.second_dev()) != cudaSuccess) {
+        cudaGetLastError();
+        ok = false;
+        return nullptr;
+    }
+    void* p = core::device_take(bufs1_, bytes, ok);
+    cudaSetDevice(0);
+    return p;
+}
 
 bool Session::work_init(Work& w, int R, std::string& err) {
     bool ok = true;
@@ -175,6 +201,20 @@ bool Session::init(std::string& err) {
     if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
+    }
+    if (m_.split()) {   // (Lapilli, V100 split) the second card's stream and the cut's hand-off events
+        // (lead fix) each event is created on the device of the stream it is recorded on; waits are cross-device
+        if (cudaEventCreateWithFlags(&ev_out_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaSetDevice(m_.second_dev()) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&stream2_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_in_, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(0);
+            err = "cannot set up the second card's stream";
+            return false;
+        }
+        cudaSetDevice(0);
+        stream0_ = stream_;
     }
     for (cudaEvent_t& e : stage_ev_)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
@@ -197,6 +237,29 @@ bool Session::init(std::string& err) {
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = o.lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
+    if (m_.split()) {   // (Lapilli, V100 split) the second card's Work and its full state set (card 0 holds the head,
+                        // the MTP block and every state crossing the cut is copied; each card's blocks touch only their own)
+        bool ok1 = true;
+        lay_work(w1_, g_, kRows, m_.context(), [&](size_t b) { return alloc1(b, ok1); });
+        Own o1;
+        lay_own(o1, g_, m_.context(), m_.kv_fmt(), false, [&](size_t b) { return alloc1(b, ok1); });
+        if (!ok1) {
+            cudaGetLastError();
+            err = "out of device memory for the second card's scratch and state";
+            return false;
+        }
+        caches1_ = o1.caches;
+        gs1_ = o1.gs, gs_win1_ = o1.gs_win, gconv1_ = o1.gconv;
+        rec_in1_ = o1.rec_in, rec_conv1_ = o1.rec_conv, rec_ab1_ = o1.rec_ab;
+        cudaSetDevice(m_.second_dev());
+        for (const SdsaCache& c : caches1_) {
+            cudaMemsetAsync(c.kv, 0, (size_t) m_.context() * kv_row_bytes(c.fmt), stream2_);
+            cudaMemsetAsync(c.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream2_);
+        }
+        cudaMemsetAsync(gs1_, 0, gs_floats_ * 4, stream2_);
+        cudaMemsetAsync(gconv1_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream2_);
+        cudaSetDevice(0);
+    }
     // every cache zeroed once: a key the indexer scores is always written before it is read, the zeros keep a stray read
     // finite
     for (const SdsaCache& c : caches_) {
@@ -249,11 +312,25 @@ int64_t Session::keys_of(int64_t last) const {
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
+    // (Lapilli, V100 split) the gdp layers' states are numbered in block order: card 0 owns [0, g0), the second card the
+    // rest; the second card's state set is kept in *1_ and its kernels run on stream2_ on its device
+    const bool sp = m_.split();
+    const int cut = sp ? m_.split_at() : (int) m_.blocks().size() + 1;
+    int g0 = 0;
+    if (sp)
+        for (int bi = 0; bi < cut; ++bi)
+            if (m_.blocks()[(size_t) bi].b.kind == Kind::Gdp) ++g0;
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        if (sp) {
+            cudaSetDevice(m_.second_dev());
+            cudaMemsetAsync(gs1_, 0, gs_floats_ * 4, stream2_);
+            cudaMemsetAsync(gconv1_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream2_);
+            cudaSetDevice(0);
+        }
         return true;
     }
     if (win_rows_ == 0) {
@@ -275,13 +352,36 @@ bool Session::settle(int64_t pos, std::string& err) {
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
     if (n == win_rows_) {
         cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        if (sp) {
+            cudaSetDevice(m_.second_dev());
+            cudaMemcpyAsync(gs1_, gs_win1_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream2_);
+            cudaSetDevice(0);
+        }
     } else {
-        for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+        for (int bi = 0; bi < (int) m_.blocks().size(); ++bi) {
+            const BlockWeights& b = m_.blocks()[(size_t) bi];
+            if (b.b.kind != Kind::Gdp) continue;
+            const bool sec = sp && bi >= cut;
+            float* st = (sec ? gs1_ : gs_) + (size_t) b.state * sf;
+            if (sec) cudaSetDevice(m_.second_dev());
+            gdp_scan((sec ? rec_conv1_ : rec_conv_) + (size_t) b.state * kRows * cc,
+                     (sec ? rec_ab1_ : rec_ab_) + (size_t) b.state * kRows * abw, abw, st, st, n, gs, nullptr,
+                     sec ? stream2_ : stream_);
+            if (sec) cudaSetDevice(0);
+        }
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    if (!sp) {
+        gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    } else {
+        gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g0, n, gs, stream_);
+        const int ng = g_.gdp_layers();
+        if (ng > g0) {
+            cudaSetDevice(m_.second_dev());
+            gdp_conv_commit(rec_in1_ + (size_t) g0 * kRows * cc, cc, (int64_t) kRows * cc,
+                            gconv1_ + (size_t) g0 * (g_.gdp.conv - 1) * cc, ng - g0, n, gs, stream2_);
+            cudaSetDevice(0);
+        }
+    }
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)

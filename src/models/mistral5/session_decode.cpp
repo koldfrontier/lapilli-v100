@@ -86,23 +86,27 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 std::string Session::info_words() const {
     core::ExpertTier* t = m_.tier();
+    if (m_.split()) return m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8";
     return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
 }
 
 Session::ExpertCounts Session::expert_counts() const {
     const core::ExpertTier* t = m_.tier();
+    if (m_.split()) return {lookups_, lookups_, 0, 0};
     if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
     return {lookups_, lookups_, 0, 0};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     core::ExpertTier* const t = m_.tier();
+    if (m_.split()) return {};
     return core::tier_cards({&t, 1});
 }
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the
 // ones it held.
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+    if (m_.split()) return {model::Status::NotImplemented, "mistral5: split keeps every expert on its card"};
     std::string e;
     core::ExpertTier* t = m_.tier();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};

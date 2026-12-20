@@ -80,7 +80,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.io_h[kMaxDrafts] = anchor;
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (m_.experts() && !m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     try {
         auto it = ds_.graphs.find(n);
         if (it != ds_.graphs.end()) {
@@ -109,7 +109,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (ds_.pending == 0) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
-    if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (m_.experts() && m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];

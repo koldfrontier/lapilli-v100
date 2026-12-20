@@ -14,6 +14,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -44,7 +45,7 @@ bool Session::check(std::string& err) {
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
     TierExperts* ex = m_.experts();
-    if (!ex->begin_window(stream_, err)) return false;
+    if (m_.experts() && !m_.experts()->begin_window(stream_, err)) return false;
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
@@ -56,7 +57,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         } else {
             const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
-            if (it != graphs_.end()) {
+            if (m_.split()) {   // (Lapilli, V100 split) the cut's two streams: windows run direct, no graph
+                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                body(w_, rows, head, keys, true);
+            } else if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second) {   // a shape's first window runs direct
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
@@ -76,13 +80,15 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         err = e.what();
         ok = false;
     }
-    ex->issue_copies();
-    ex->end_window(rows, stream_);
+    if (ex) {
+        ex->issue_copies();
+        ex->end_window(rows, stream_);
+    }
     win_pos_ = pos0;
     win_rows_ = rows;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
-    return ok && check(err) && !ex->failed(err);
+    return ok && check(err) && (!ex || !ex->failed(err));
 }
 
 void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
@@ -192,7 +198,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    if (rows <= kRows && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
+    if (rows <= kRows && ring && m_.experts() && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
@@ -201,6 +207,16 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring) {
     const int LT = g_.n_latent, k = g_.n_used;
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);
+    if (m_.split()) {   // (Lapilli, V100 split) every expert of the layer lives on the card that runs it: no hand-off
+        bk::moe_plan(w.ids, rows, k, g_.n_expert, m_.split_tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok,
+                     stream_);
+        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+        bk::native_expert_gateless(L, g_.clamp);
+        const int pairs = rows * k;
+        bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs,
+                                  w.exq, w.ex_scr, w.ex_rows, stream_);
+        return;
+    }
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     if (off) ex.ring(mw.layer, rows, w.lat, w.ids, stream_);
@@ -220,18 +236,24 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
+void Session::body(Work& w0, int rows, int head, int64_t keys, bool window) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
-    const int32_t* pos = w.io + w.R;
-    for (const BlockWeights& b : m_.blocks()) {
+    // (Lapilli, V100 split) the second card's blocks run on its own Work, state set, stream and device: the cut copies the
+    // residual streams (and the staged tokens and positions) over, and the streams back for the readout and the head.
+    const bool sp = m_.split();
+    const int cut = sp ? m_.split_at() : (int) m_.blocks().size() + 1;
+    Work* pw = &w0;
+    const auto run = [&](const BlockWeights& b) {
+        Work& w = *pw;
+        const int32_t* pos = w.io + w.R;
         if (b.b.kind == Kind::Mlp) {
             read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
             mx8(w, b.up, w.xf, rows, w.ffh);
             relu2(w.ffh, w.ffh, (int64_t) rows * b.up.rows, g_.clamp, stream_);
             mx8(w, b.down, w.ffh, rows, w.upd);
             write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
-            continue;
+            return;
         }
         if (b.moe.layer >= 0) {
             read_norm(w.streams, b.moe.read, b.moe.norm, eps, rows, E, w.xr, stream_);
@@ -241,13 +263,41 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
         write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
-        if (b.moe.layer < 0) continue;
+        if (b.moe.layer < 0) return;
         read_norm(w.streams, b.ffn.read, b.ffn_norm, eps, rows, E, w.xf, stream_);
         shared_expert(w, b.moe, w.xf, rows, w.upd);
         moe_finish(w, b.moe, rows, true, w.routed);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
         write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+    };
+    for (int idx = 0; idx < (int) m_.blocks().size(); ++idx) {
+        if (idx == cut) {   // the cut: streams and staged rows to the second card, then its stream and state set
+            cudaMemcpyAsync(w1_.streams, w0.streams, (size_t) rows * kStreams * E * 4, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(w1_.io, w0.io, (size_t) rows * 4, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpyAsync(w1_.io + w1_.R, w0.io + w0.R, (size_t) rows * 4, cudaMemcpyDeviceToDevice, stream_);
+            cudaEventRecord(ev_out_, stream_);
+            cudaStreamWaitEvent(stream2_, ev_out_, 0);
+            stream_ = stream2_;
+            cudaSetDevice(m_.second_dev());
+            caches_.swap(caches1_);
+            std::swap(gs_, gs1_), std::swap(gs_win_, gs_win1_), std::swap(gconv_, gconv1_);
+            std::swap(rec_in_, rec_in1_), std::swap(rec_conv_, rec_conv1_), std::swap(rec_ab_, rec_ab1_);
+            pw = &w1_;
+        }
+        run(m_.blocks()[(size_t) idx]);
     }
+    if (sp) {   // the second card's part is in: its streams back to the main card's Work, for the readout and the head
+        cudaMemcpyAsync(w0.streams, w1_.streams, (size_t) rows * kStreams * E * 4, cudaMemcpyDeviceToDevice, stream_);
+        cudaEventRecord(ev_in_, stream_);
+        cudaStreamWaitEvent(stream0_, ev_in_, 0);
+        cudaSetDevice(0);
+        stream_ = stream0_;
+        caches_.swap(caches1_);
+        std::swap(gs_, gs1_), std::swap(gs_win_, gs_win1_), std::swap(gconv_, gconv1_);
+        std::swap(rec_in_, rec_in1_), std::swap(rec_conv_, rec_conv1_), std::swap(rec_ab_, rec_ab1_);
+        pw = &w0;
+    }
+    Work& w = *pw;
     read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
     if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);

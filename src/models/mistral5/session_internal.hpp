@@ -112,6 +112,8 @@ private:
     }
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
+    /// (Lapilli, V100 split) a buffer of the second card's Work and state set, taken on its device.
+    void* alloc1(size_t bytes, bool& ok);
     bool work_init(Work& w, int R, std::string& err);
     bool settle(int64_t pos, std::string& err);
     int64_t keys_of(int64_t last) const;
@@ -145,15 +147,23 @@ private:
     Mistral5Model& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t stream2_ = nullptr, stream0_ = nullptr;   // (Lapilli, V100 split) the second card's stream
+    cudaEvent_t ev_out_ = nullptr, ev_in_ = nullptr;       // the cut's hand-off events
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     Work w_;                                  // a window's
+    Work w1_;                                 // (Lapilli, V100 split) the second card's window scratch: the cut's blocks use it
+    std::vector<void*> bufs1_;                // (Lapilli, V100 split) the second card's session buffers
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
+    // (Lapilli, V100 split) the second card's full state set (same indexing by b.state), swapped in at the cut
+    std::vector<SdsaCache> caches1_;
+    float *gs1_ = nullptr, *gs_win1_ = nullptr, *gconv1_ = nullptr;
+    float *rec_in1_ = nullptr, *rec_conv1_ = nullptr, *rec_ab1_ = nullptr;
     size_t gs_floats_ = 0;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;

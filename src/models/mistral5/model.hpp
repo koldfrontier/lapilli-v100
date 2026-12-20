@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/split_hooks.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
@@ -73,7 +74,7 @@ struct MtpWeights {
 class TierExperts;
 class PromptPath;
 
-class Mistral5Model final : public model::LoadedModel {
+class Mistral5Model final : public model::LoadedModel, public model::SplitHooks {
 public:
     Mistral5Model();
     ~Mistral5Model() override;
@@ -83,6 +84,12 @@ public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
     model::PeerHooks* peer() const override;
+    std::string gpu_report(int card) const override;
+    /// (Lapilli, V100 split) gpu-mode split: the cut, the second card, its layers' expert tables.
+    bool split() const { return split_; }
+    int split_at() const { return split_at_; }
+    int second_dev() const { return second_; }
+    const unsigned long long* split_tab(int l) const { return s_tab_[(size_t) l]; }
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -116,6 +123,12 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
+    // (Lapilli, V100 split) gpu-mode split (SplitHooks): the layers cut by the shares, every expert of a layer on the card
+    // that runs it, the head, the MTP block and every session state on the main card.
+    model::SplitSpec split_spec(const model::GpuCards& c) const override;
+    bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
+    std::string split_part(size_t card) const override;
+    bool load_split_experts(core::LoadPlan& reads, int file, std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -134,6 +147,12 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
+    bool split_ = false;
+    int split_at_ = 0, second_ = 1, load_dev_ = 0;
+    const model::LoadRequest* sreq_ = nullptr;
+    std::vector<int> moe_dev_;
+    std::vector<unsigned long long*> s_tab_;
+    uint64_t split_experts_[2] = {0, 0};
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
