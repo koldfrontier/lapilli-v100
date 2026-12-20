@@ -52,6 +52,7 @@ struct ExpertTierSpec {
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU
+        float relu2 = 0;          ///< > 0: gateless experts, blob [up | down], h = relu(c tanh(u / c))^2 with c = relu2
     };
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals
@@ -68,6 +69,10 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
+    std::vector<int> peer_reserves_mib;
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;

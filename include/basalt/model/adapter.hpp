@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/multi_gpu.hpp"
+#include "basalt/model/kv_formats.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
 #include "basalt/model/rope_flags.hpp"
@@ -101,6 +102,7 @@ struct LoadRequest {
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
     int peer_reserve_mib = 600;       ///< VRAM a second card leaves free
+    std::vector<int> peer_reserves_mib; ///< reserves in peer order (empty: peer_reserve_mib for every peer)
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
@@ -267,6 +269,8 @@ public:
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
+    /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
+    virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
@@ -509,6 +513,9 @@ public:
     }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
+    /// The KV cache formats --kv takes, default first, experimental ones marked: the one list the model's flag check, the
+    /// plan answer and the bench read. Empty for a model that takes no --kv.
+    virtual KvFormats kv_formats() const { return {}; }
     /// The flags the quality gate starts this model with, space separated.
     virtual const char* quality_flags() const { return ""; }
     /// The widest window the gate scores on this model; 0 takes what the request asks.

@@ -262,6 +262,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
+        if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
         fmt_.push_back(f);
     }
     act_stride_ = kernels::cpu::native_act_stride();   // the layout is loaded before the tier (an EXL3 layer's floats are wider)

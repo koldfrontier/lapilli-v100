@@ -18,7 +18,7 @@ namespace basalt::program::tokenizer {
 
 namespace {
 
-constexpr uint32_t kOutOfRange = 0xFFFFFFFFu;
+
 
 }  // namespace
 
