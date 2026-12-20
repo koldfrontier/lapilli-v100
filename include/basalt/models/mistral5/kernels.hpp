@@ -162,6 +162,17 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
 /// y[t][r] (row-major [ncols][n_out]) = W[r][0..n_in) . x[t][0..n_in), W in MXFP8 blocks (132 B per 128 values), x as
 /// q8_1 blocks (36 B per 32 values); n_in a multiple of 128, n_out > 0, ncols > 0.
 void mx8_mmvq_v70(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// The prompt path's MXFP8 products over more rows (ncols a prompt chunk's rows): the input's rows are quantized to the
+/// decode path's q8_1 bits, with each value q * d (d the block's fp16 scale) stored as fp16 (x_f16 [ncols][n_in] halfs):
+/// mx8_quant_f16_v70 forms it, mx8_gemm_v70 multiplies it by the E4M3 codes x UE8M0 scales in fp32 FMA, tiled 8 output
+/// rows by 64 tokens a block.  Numerically the decode product with the fp16 rounding of q * d.
+void mx8_quant_f16_v70(const float* x, void* x_f16, int n_in, int ncols, void* stream);
+void mx8_gemm_v70(const void* weights, const void* x_f16, float* y, int n_in, int n_out, int ncols, void* stream);
+/// out[pair] = peer[pair] for the pairs whose entry kind is 2 (the second card's): a prompt chunk's peer share.
+void peer_merge_rows_v70(float* out, const float* peer, const int32_t* kind, int64_t pairs, int width, void* stream);
+/// The prompt path's BF16 product when cuBLAS BF16 is not available (Volta): y[t][o] (ld_y apart) = W[o][0..K) . x[t][0..K),
+/// W BF16 [n_out][K], x FP32 [ncols][K]; K any positive width (pointless beyond the model width, the caller checks).
+void bf16w_gemm_v70(const void* w_bf16, const float* x, float* y, int K, int n_out, int ncols, int ld_y, void* stream);
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).
 void v_patches(const float* planar, int gx, int gy, int patch, float* out, void* stream);

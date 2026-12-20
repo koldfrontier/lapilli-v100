@@ -2,6 +2,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -9,6 +10,16 @@
 #include <cstring>
 
 namespace basalt::models::mistral5 {
+
+// (Lapilli, V100) the rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card
+// lacks (about a second when most are off it, the time of some 300 rows in windows), so with experts off the card from
+// kCopiedFrom. In --gpu-mode split the two cards' layers are placed per card and PromptPath is single-card: reads stay
+// windows there (chunk_from is past any read).
+int Session::chunk_from() const {
+    if (m_.split()) return 1 << 30;
+    constexpr int kCopiedFrom = 320;
+    return m_.experts() && m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+}
 
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as its
 // buffers hold, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
@@ -51,13 +62,6 @@ bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
-int Session::chunk_from() const {
-    // (Lapilli, V100) no MXFP8/W4A8 prompt path: every read runs as decode windows of at most kRows rows
-    return 1 << 30;
-}
-
 // A prompt piece: chunks of up to PromptPath::kMaxChunk rows (the path's buffers sized to the piece, or narrower when
 // the card is short), a short tail in windows of kRows rows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -74,7 +78,22 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int left = r.n_tokens - t0;
         int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
+        bool ok;
+        if (n > kRows) {
+            ok = chunk(r.tokens + t0, nullptr, n, at, err);
+            if (!ok && !prompt_->began()) {   // (Lapilli, V100) no room for the prompt's buffers: these rows in windows
+                basalt::log::info("basalt mistral5", "prompt path unavailable (%s): %d rows in decode windows", err.c_str(), n);
+                err.clear();
+                ok = true;
+                for (int w0 = 0; w0 < n && ok; w0 += kRows) {
+                    const int nr = std::min(kRows, n - w0);
+                    if (w0 > 0 && !settle(at + w0, err)) { ok = false; break; }
+                    ok = forward(r.tokens + t0 + w0, nr, at + w0, 0, nullptr, err);
+                }
+            }
+        } else {
+            ok = forward(r.tokens + t0, n, at, 0, nullptr, err);
+        }
         if (!ok) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
