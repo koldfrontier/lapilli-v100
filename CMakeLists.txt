@@ -2465,8 +2465,9 @@ if(BUILD_TESTING)
 endif()
 # MMQ (ggml-cuda) for the prompt path's experts: the kernel, one instance per format the packs use, and the
 # activation quantizer; mmq_host.cu holds its few host symbols
-# (Lapilli-m5n port) mistral5-only smoke build: no MMQ instance types compiled (sm_70 ptxas on the IQ/K MMQ instances takes >20 min each; the decode path does not use MMQ). Set to "mxfp4 q8_0" for the prompt path.
-set(_mmq_types )
+# (Lapilli-m5n port) MMQ types compiled: hy4flash hybrid prompt path needs q8_0 (dense), nvfp4 (16L experts), q6_k (25L experts).
+# The mistral5 seed build used an empty list; the IQ/K instances are the slow sm_70 ptxas ones.
+set(_mmq_types q8_0 nvfp4 q6_k)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 set(_mmq_fast_srcs src/prefill/moe_mmq.cu
             src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
