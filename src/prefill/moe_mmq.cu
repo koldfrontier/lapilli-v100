@@ -154,6 +154,10 @@ unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 template <class F>
 void with_type(ggml_type t, F&& f) {
     switch (t) {
+        // (Lapilli-m5n port, 2026-12-22) restored for hy4flash hybrid: Q8_0 dense, NVFP4 + Q6_K experts.
+        case GGML_TYPE_Q8_0: f(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}); break;
+        case GGML_TYPE_Q6_K: f(std::integral_constant<ggml_type, GGML_TYPE_Q6_K>{}); break;
+        case GGML_TYPE_NVFP4: f(std::integral_constant<ggml_type, GGML_TYPE_NVFP4>{}); break;
         default:
             basalt::log::error("basalt", "prefill mmq: type %d is not covered", (int) t);
             std::exit(1);
