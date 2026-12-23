@@ -49,6 +49,7 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
 #include "guarded_h.hpp"
+#include "hy4_profile_r11.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <cuda_runtime.h>
@@ -1328,6 +1329,7 @@ public:
     bool h_text_prefill_ = false;
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
       try {
+        const hy4_r11::Prefill r11_prefill(r.n_tokens,r.total_tokens);
         struct HScope { bool& value; bool prior; explicit HScope(bool& v):value(v),prior(v){value=true;} ~HScope(){value=prior;} } h_scope(h_text_prefill_);
         const core::OnDevice on(m_.device());
         std::string err;
@@ -2098,6 +2100,8 @@ private:
             if (loaded_.insert({(int) w->type + 100 * card_, n_out}).second) mmq::load(w->type, n_out);
             for (int r0 = 0; r0 < R; r0 += arows_) {
                 const int nb = std::min(arows_, R - r0);
+                const hy4_r11::Scope r11_route(hcaller != HCaller::None ? hy4_r11::Label::TaggedDirect : hy4_r11::Label::Direct,
+                    hy4_r11::shape(int(hcaller),hlayer,n_in,n_out,nb,int(w->type),card_));
                 if (hcaller != HCaller::None && m_.guarded_h()->product(hcaller,hlayer,w,x+(size_t)r0*n_in,y+(size_t)r0*n_out,n_in,n_out,nb,h_text_prefill_,stream_)) continue;
                 mmq::quantize(x + (size_t) r0 * n_in, nullptr, mmq_xq_, w->type, n_in, n_in, nb, stream_);
                 mmq::Product p;
@@ -2129,6 +2133,7 @@ private:
     // The per-head products of the absorbed attention (k_b: 192 -> 512, v_b: 512 -> 256 per head): a chunk takes MMQ, a head at a time
     // over the rows of the step; a window keeps the kernel that rounds like the other single-row products.
     void heads_product(const DevTensor* w, const float* x, int x_head_stride, int x_tok_stride, int H, int rows, int k, int R, float* y) {
+        const hy4_r11::Scope r11_heads(hy4_r11::Label::Heads,hy4_r11::shape(-1,-1,k,rows,R,int(w->type),card_));
         namespace mmq = basalt::prefill::mmq;
         if (!win(R) && R <= arows_ && mmq::built() && mmq::fits(w->type, rows)) {
             if (loaded_.insert({(int) w->type + 100 * card_, rows}).second) mmq::load(w->type, rows);
@@ -2158,6 +2163,7 @@ private:
     }
     // Single pre-quantized MMQ product of `nb` rows (nb <= arows_) against weight `w`.
     void gemm_mmq_q8(const DevTensor* w, const void* xq, float* y, int n_in, int n_out, int nb) {
+        const hy4_r11::Scope r11_cached(hy4_r11::Label::Cached,hy4_r11::shape(-1,-1,n_in,n_out,nb,int(w->type),card_));
         namespace mmq = basalt::prefill::mmq;
         mmq::Product p;
         p.w = w->ptr;
@@ -2202,10 +2208,13 @@ private:
                 if (loaded_.insert({(int) w->type + 100 * card_, n_out}).second) mmq::load(w->type, n_out);
                 const bool h_cache_miss = xq_n_type_ != w->type;
                 if (h_cache_miss) {
+                    const hy4_r11::Scope r11_quant(hy4_r11::Label::CommonQuantize,hy4_r11::shape(int(hcaller),hlayer,g_.n_embd,n_out,R,int(w->type),card_));
                     mmq::quantize(xn_, nullptr, xq_xn_, w->type, g_.n_embd, g_.n_embd, R, stream_);
                     xq_n_type_ = w->type;
                     xq_n_q8p_ = false;
                 }
+                const hy4_r11::Scope r11_route(hcaller != HCaller::None ? hy4_r11::Label::TaggedCached : hy4_r11::Label::Cached,
+                    hy4_r11::shape(int(hcaller),hlayer,g_.n_embd,n_out,R,int(w->type),card_));
                 if (hcaller != HCaller::None && m_.guarded_h()->product(hcaller,hlayer,w,xn_,y,g_.n_embd,n_out,R,h_text_prefill_,stream_,h_cache_miss)) return;
                 gemm_mmq_q8(w, xq_xn_, y, g_.n_embd, n_out, R);
                 return;
@@ -3682,9 +3691,15 @@ private:
             for (int r0 = 0; r0 < R; r0 += arows_) {
                 const int nb = std::min(arows_, R - r0);
                 mmq::quantize(xn_ + (size_t) r0 * E, nullptr, xq_xn_, wrd->type, E, E, nb, stream_);
+                { const hy4_r11::Scope r11_family(hy4_r11::Label::RoutedDown,uint64_t(l));
                 gemm_mmq_q8(wrd, xq_xn_, xlat_ + (size_t) r0 * L, E, L, nb);
+                }
+                { const hy4_r11::Scope r11_family(hy4_r11::Label::SharedGate,uint64_t(l));
                 gemm_mmq_q8(wsg, xq_xn_, sg + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
+                }
+                { const hy4_r11::Scope r11_family(hy4_r11::Label::SharedUp,uint64_t(l));
                 gemm_mmq_q8(wsu, xq_xn_, su + (size_t) r0 * g_.n_ff_exp, E, g_.n_ff_exp, nb);
+                }
             }
         } else {
             quant_n(R);
@@ -3719,7 +3734,9 @@ private:
                 const int nb = std::min(arows_, R - r0);
                 mmq::swiglu_clamped_quantize(sg + (size_t) r0 * g_.n_ff_exp, su + (size_t) r0 * g_.n_ff_exp, mmq_xq_,
                                              wsdn->type, nb, g_.n_ff_exp, 0.0f, stream_, nullptr, /*exact_exp=*/true);
+                { const hy4_r11::Scope r11_family(hy4_r11::Label::SharedDown,uint64_t(l));
                 gemm_mmq_q8(wsdn, mmq_xq_, sh_ + (size_t) r0 * E, g_.n_ff_exp, E, nb);
+                }
             }
         } else {
             bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, R, g_.n_ff_exp, g_.n_ff_exp, stream_);

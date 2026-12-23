@@ -1,5 +1,6 @@
 // R9 admission only. The frozen R8 arithmetic adapter is a separate unchanged file.
 #pragma once
+#include "hy4_profile_r11.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -27,12 +28,15 @@ public:
         if(!d||!h||!done||uintptr_t(d)%alignof(Status))throw std::runtime_error("guard storage/event contract");
     }
     Status inspect(const float*x,uint64_t n,cudaStream_t stream){
+        const hy4_r11::Scope r11_guard(hy4_r11::Label::Guard,n);
         if(n&&!x)throw std::runtime_error("guard null input");
         cuda_check(cudaMemsetAsync(device_,0,sizeof(Status),stream),"guard reset");++calls.resets;
         cuda_check(scan_async(x,n,device_,stream),"guard scan");if(n)++calls.scans;
         cuda_check(cudaMemcpyAsync(host_,device_,sizeof(Status),cudaMemcpyDeviceToHost,stream),"guard status copy");++calls.copies;
         cuda_check(cudaEventRecord(done_,stream),"guard decision event");++calls.events;
+        { const hy4_r11::Scope r11_wait(hy4_r11::Label::GuardWait,n);
         cuda_check(cudaEventSynchronize(done_),"guard host decision");++calls.host_waits;++calls.decisions;
+        }
         Status value=*host_;if(value.clean())++calls.accepted;else ++calls.rejected;return value;
     }
 };

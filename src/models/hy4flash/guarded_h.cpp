@@ -1,4 +1,5 @@
 #include "guarded_h.hpp"
+#include "hy4_profile_r11.hpp"
 #include "guarded_h_host.hpp"
 #include "hy4_hgemm_r8_adapter.hpp"
 #include "hgemm_guard_r9.h"
@@ -152,7 +153,7 @@ struct GuardedH::Impl {
     }
 };
 
-GuardedH::GuardedH(const Hy4Model&m,cudaStream_t s)try:p_(std::make_unique<Impl>(m)){const core::OnDevice on(m.device());p_->init(m,s);}catch(const std::exception&e){throw GuardedHFailure(e.what());}
+GuardedH::GuardedH(const Hy4Model&m,cudaStream_t s)try:p_(std::make_unique<Impl>(m)){hy4_r11::initialize();const core::OnDevice on(m.device());p_->init(m,s);}catch(const std::exception&e){throw GuardedHFailure(e.what());}
 GuardedH::~GuardedH()=default;
 void GuardedH::invalidate()noexcept{p_->invalidate();}
 void GuardedH::attach(const Hy4Model&m){auto&p=*p_;try{const core::OnDevice on(p.device);p.certs.clear();const auto certificate_start=std::chrono::steady_clock::now();
@@ -170,6 +171,7 @@ void GuardedH::detach(cudaStream_t s)noexcept{auto&p=*p_;if(!p.enabled||!p.bound
     if(cublasSetStream(p.handle,nullptr)!=CUBLAS_STATUS_SUCCESS)p.poisoned=true;
     p.stream=nullptr;p.bound=false;if(!hhost::add(p.detaches)){p.overflow=true;p.valid=false;}}
 bool GuardedH::product(HCaller tag,int layer,const DevTensor*t,const float*x,float*y,int k,int n,int rows,bool prefill,cudaStream_t stream,bool miss){
+    const hy4_r11::Scope r11_admission(hy4_r11::Label::Admission,hy4_r11::shape(int(tag),layer,k,n,rows,8));
     if(tag==HCaller::None)return false;auto&p=*p_;std::lock_guard<std::mutex> lock(p.mutex);int c=int(tag);
     if(!prefill){p.add(p.excluded[0]);return false;}
     if(!hhost::shape(c,k,n,rows)){p.add(p.excluded[2]);return false;}
@@ -193,7 +195,7 @@ bool GuardedH::product(HCaller tag,int layer,const DevTensor*t,const float*x,flo
 void GuardedH::excluded(HCaller c,bool prefill,bool window)noexcept{if(c==HCaller::None)return;auto&p=*p_;
     if(!hhost::add(p.excluded[!prefill?0:window?1:4])){p.overflow=true;p.valid=false;}}
 void GuardedH::request_begin()noexcept{auto&p=*p_;std::lock_guard<std::mutex>lock(p.mutex);
-    if(p.active){p.valid=false;return;}p.active=true;p.rows={};p.excluded={};if(!hhost::add(p.ordinal)){p.valid=false;p.overflow=true;}}
+    if(p.active){p.valid=false;return;}p.active=true;p.rows={};p.excluded={};if(!hhost::add(p.ordinal)){p.valid=false;p.overflow=true;}hy4_r11::request_begin(p.ordinal);}
 void GuardedH::request_end(int flow,const char*name,bool incomplete,int prompt_rows,bool lent,bool ring_active)noexcept{auto&p=*p_;std::lock_guard<std::mutex>lock(p.mutex);
     try{if(!p.active)p.valid=false;std::ostringstream o;o<<"{\"schema\":1,\"kind\":\"engine_request_return\",\"pid\":"<<getpid()<<",\"h_enabled\":"<<(p.enabled?"true":"false")
         <<",\"ordinal\":"<<p.ordinal<<",\"flow\":"<<flow<<",\"flow_name\":\""<<name<<"\",\"incomplete\":"<<(incomplete?"true":"false")

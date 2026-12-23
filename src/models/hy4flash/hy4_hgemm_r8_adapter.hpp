@@ -1,5 +1,6 @@
 // R8 standalone adapter. No engine integration or new CUDA arithmetic.
 #pragma once
+#include "hy4_profile_r11.hpp"
 #include "basalt/kernels/decode_f16.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include <cuda_runtime.h>
@@ -52,11 +53,13 @@ public:
         blas(cublasSetAtomicsMode(h_,CUBLAS_ATOMICS_NOT_ALLOWED));
     }
     void convert_x(Shape s, const float* x) {
+        const hy4_r11::Scope r11_convert(hy4_r11::Label::ConvertX,hy4_r11::shape(-1,-1,s.k,s.n,s.t,Q8));
         if (!eligible(s)) throw std::runtime_error("H conversion outside eligible shape");
         basalt::kernels::f32_to_f16_sat(x,x_,int64_t(s.k)*s.t,stream_);
         ++counts.activations;
     }
     void decode_slice(Shape s, const void* q, int start, int rows) {
+        const hy4_r11::Scope r11_decode(hy4_r11::Label::DecodeW,(uint64_t(uint32_t(start))<<32)|uint32_t(rows));
         if (!eligible(s) || start<0 || rows<=0 || rows>SLICE || start+rows>s.n)
             throw std::runtime_error("H decode outside eligible slice");
         const size_t stride=size_t(s.k/32)*34;
@@ -75,9 +78,11 @@ public:
         for(int start=0;start<s.n;start+=SLICE) {
             int rows=std::min(SLICE,s.n-start);
             decode_slice(s,q,start,rows);
+            { const hy4_r11::Scope r11_gemm(hy4_r11::Label::Gemm,(uint64_t(uint32_t(start))<<32)|uint32_t(rows));
             blas(cublasGemmEx(h_,CUBLAS_OP_T,CUBLAS_OP_N,rows,s.t,s.k,
                 &one,w_,CUDA_R_16F,s.k,x_,CUDA_R_16F,s.k,&zero,y+start,
                 CUDA_R_32F,ldy,CUBLAS_COMPUTE_32F,static_cast<cublasGemmAlgo_t>(ALGO)));
+            }
             ++counts.gemms;
             if(record) {
                 if(first_product_slice_count==first_product_slices.size())
