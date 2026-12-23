@@ -9,6 +9,11 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <set>
+#include <tuple>
 #include "basalt/log.hpp"
 
 #define MMQ_ITER_K             256
@@ -1020,6 +1025,25 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 }
 
+// Opt-in host diagnostic of the selected tile, not merely the caller's requested hint.
+// No CUDA calls or launch changes. Bounded first tuples; the same gate is used in A and G.
+inline void mmq_trace_q8_tile(const mmq_args& args, int device, int J, int variant) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BASALT_MMQ_TILE_TRACE");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    if (!enabled || args.ncols_max <= 96 || J <= 0) return;
+    using Key = std::tuple<int, int64_t, int64_t, int64_t, int64_t, int64_t, int, int>;
+    static std::mutex mutex;
+    static std::set<Key> seen;
+    const Key key{device, args.ncols_x, args.nrows_x, args.ncols_max, args.ncols_opt, args.nchannels_y, J, variant};
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (seen.size() >= 128 || !seen.insert(key).second) return;
+    basalt::log::info("mmq-tile", "device=%d type=Q8_0 K=%lld out=%lld rows=%lld opt=%lld groups=%lld J=%d variant=%d fallback=0",
+                     device, (long long) args.ncols_x, (long long) args.nrows_x, (long long) args.ncols_max,
+                     (long long) args.ncols_opt, (long long) args.nchannels_y, J, variant);
+}
+
 template <ggml_type type, bool fallback, int V = 0>
 void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int    id    = ggml_cuda_get_device();
@@ -1045,6 +1069,9 @@ void mul_mat_q_switch_J(ggml_backend_cuda_context & ctx, const mmq_args & args, 
             ntiles_J_best = ntiles_x;
         }
     }
+
+    if constexpr (type == GGML_TYPE_Q8_0 && !fallback)
+        mmq_trace_q8_tile(args, id, J_best, mmq_hmma_variant(type, J_best, V));
 
     switch (J_best) {
         case   8:

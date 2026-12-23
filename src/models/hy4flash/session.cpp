@@ -515,6 +515,15 @@ public:
         return on;
     }
 
+    // Experimental tiered-prompt reuse; the process must opt in before buffers are sized.
+    static bool latent_reuse_on() {
+        static const bool on = [] {
+            const char* e = std::getenv("BASALT_HY4_LATENT_REUSE");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        return on;
+    }
+
     // The buffers for `R` rows; false (with nothing left allocated) when the card has no room. With `count` it allocates nothing and
     // adds up the device bytes they would take (each rounded up to the driver's 2 MiB pages, an upper bound).
     bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr) {
@@ -646,6 +655,12 @@ public:
         // card; with a RAM or peer tier the ring already stages them, and the pinned path stalls the layer behind its
         // router ids (measured: Hy4 16K prefill 4096 -> 2950 tok/s).
         const bool prompt_mmq = R > kMaxWindow && basalt::prefill::mmq::built() && tier_ && tier_->all_on_main();
+        // Reuse only the latent Q8 rows on Volta; keep the pinned launch lists below all-on-main.
+        // R > kBatchRows leaves decode/wide buffers unchanged; cap the opt-in at the prompt limit.
+        const bool latent_mmq = prompt_mmq ||
+            (R > kBatchRows && R <= kMaxChunk && basalt::prefill::mmq::built() && tier_ &&
+             basalt::volta::card() && latent_reuse_on());
+        const size_t xq_lat_b = latent_mmq ? basalt::prefill::mmq::q8_bytes((int64_t) R, g_.n_latent) : 0;
         if (prompt_mmq) {
             const int64_t n_pairs = (int64_t) R * g_.n_used;
             const int64_t bnd_cap = (int64_t) 2 * g_.n_expert + 64;
@@ -695,7 +710,7 @@ public:
             f((int64_t) ((mmq_xq_b + 3) / 4));
             if (xq_xn_b > 0) f((int64_t) ((xq_xn_b + 3) / 4));
             if (q8_sc_b > 0) f((int64_t) ((q8_sc_b + 3) / 4));
-            if (prompt_mmq) f((int64_t) ((basalt::prefill::mmq::q8_bytes(R, g_.n_latent) + 3) / 4));
+            if (xq_lat_b > 0) f((int64_t) ((xq_lat_b + 3) / 4));
             b = Bufs();
             return true;
         }
@@ -725,9 +740,9 @@ public:
                 b.q8_sc_cap = q8_sc_b;
             }
         }
-        if (ok && prompt_mmq) {
+        if (ok && xq_lat_b > 0) {
             void* ql = nullptr;
-            if (cudaMalloc(&ql, basalt::prefill::mmq::q8_bytes(R, g_.n_latent)) != cudaSuccess) ok = false;
+            if (cudaMalloc(&ql, xq_lat_b) != cudaSuccess) ok = false;
             else {
                 b.dev.push_back(ql);
                 b.xq_lat = ql;
@@ -2026,6 +2041,16 @@ private:
         bk::native_q8_planes_mmvq_segments(a->q8_planes_base, a->q8_planes_total, seg, n_in, ncols, stream_);
     }
 
+    // Experimental dense-Q8 tile selection; zero preserves the existing dispatch.
+    // opt_rows sizes the tile only: max_rows and every launch/bounds/ID remain unchanged.
+    static int dense_q8_opt_rows(const DevTensor* w, int n_out, int rows) {
+        static const bool enabled = [] {
+            const char* e = std::getenv("BASALT_HY4_Q8_OPT_ROWS");
+            return e != nullptr && std::strcmp(e, "96") == 0;
+        }();
+        return enabled && w->type == GGML_TYPE_Q8_0 && rows > 96 && n_out % 128 == 0 ? 96 : 0;
+    }
+
     // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
     void gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
         namespace mmq = basalt::prefill::mmq;
@@ -2058,6 +2083,7 @@ private:
                 p.ids = mmq_ident_;
                 p.total_rows = nb;
                 p.max_rows = nb;
+                p.opt_rows = dense_q8_opt_rows(w, n_out, nb);
                 p.dst = y + (size_t) r0 * n_out;
                 p.ld_dst = n_out;
                 mmq_->run(p, stream_);
@@ -2093,6 +2119,7 @@ private:
             p.ids = heads_ids_;
             p.total_rows = (int64_t) H * R;
             p.max_rows = R;
+            p.opt_rows = dense_q8_opt_rows(w, rows, R);
             p.dst = y;
             p.ld_dst = rows;
             mmq_->run(p, stream_);
@@ -2115,6 +2142,7 @@ private:
         p.ids = mmq_ident_;
         p.total_rows = nb;
         p.max_rows = nb;
+        p.opt_rows = dense_q8_opt_rows(w, n_out, nb);
         p.dst = y;
         p.ld_dst = n_out;
         mmq_->run(p, stream_);
@@ -4092,8 +4120,15 @@ private:
                 put_i32(B.tok, tok_h, (size_t) rows);
                 put_i32(B.bounds, bnd_h, (size_t) (nb + 1));
             }
-            if (xq_lat_) mmq::gather_q8(xq_lat_, R, B.tok, xq1_, rows, L, st);
-            else mmq::quantize(xlat_, B.tok, xq1_, el.gu_type, L, L, rows, st);
+            if (xq_lat_) {
+                mmq::gather_q8(xq_lat_, R, B.tok, xq1_, rows, L, st);
+                if (!latent_reuse_logged_ && latent_reuse_on() && !prompt_pinned_) {
+                    basalt::log::info("basalt hy4flash",
+                                      "latent reuse: gather queued card=%d chunk=%d latent=%d type=%d pairs=%lld pinned=0",
+                                      card_, R, L, el.gu_type, (long long) rows);
+                    latent_reuse_logged_ = true;
+                }
+            } else mmq::quantize(xlat_, B.tok, xq1_, el.gu_type, L, L, rows, st);
             mmq::Product p;
             p.w = w_gu ? nullptr : blobs;
             p.w_ptrs = w_gu;
@@ -5323,6 +5358,7 @@ private:
     bool big_bufs_ = false;   // the row buffers in use are big_'s (a prompt chunk), not the decode ones
     int tier_lo_c_ = 0, tier_n_c_ = 0;   // the current card's tier span: tl = l - tier_lo_c_, count tier_n_c_
     void *mmq_xq_ = nullptr, *xq_lat_ = nullptr, *xq_xn_ = nullptr;
+    bool latent_reuse_logged_ = false;   // once per session, only after a tiered gather is queued
     uint16_t* q8_sc_t_ = nullptr;
     size_t q8_sc_cap_ = 0, q8_act_bytes_ = 0;
     static constexpr int kQ8ScCache = 8;
