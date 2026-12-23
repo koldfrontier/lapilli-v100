@@ -48,6 +48,7 @@ constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residua
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
 
+class GuardedH;
 class Hy4Model final : public model::LoadedModel, private model::SplitHooks {
 public:
     Hy4Model();
@@ -93,6 +94,7 @@ public:
     model::BatchShared& batch_shared() const { return batch_; }
     /// The forward scratch every session shares (session.cpp's Scratch, allocated by the first session): row buffers, expert
     /// staging and workspaces. Sessions hold only their conversation's state. One per card of a layer split.
+    std::shared_ptr<GuardedH>& guarded_h() const { return guarded_h_; }
     std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }
     const std::string& path() const { return path_; }
@@ -149,6 +151,7 @@ private:
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable model::BatchShared batch_;
     mutable std::array<std::shared_ptr<void>, 2> scratch_;
+    mutable std::shared_ptr<GuardedH> guarded_h_;
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable uint64_t drafter_bytes_ = 0;
     mutable std::vector<void*> solo_owners_;

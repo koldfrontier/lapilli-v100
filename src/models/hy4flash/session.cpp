@@ -48,6 +48,7 @@
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
+#include "guarded_h.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <cuda_runtime.h>
@@ -155,6 +156,7 @@ struct Bufs {
 // syncs its stream before it returns, so one set serves every session; only a conversation's own state is per session.
 struct Scratch {
     int device = -1;
+    std::shared_ptr<GuardedH> guarded_h;
     Bufs dec;
     // a batch window's row buffers, its head's rows and logits: made at the first window wider than a session's own
     Bufs wide;
@@ -235,6 +237,7 @@ public:
             if (copy_) cudaStreamDestroy(copy_);
             if (ids_st_) cudaStreamDestroy(ids_st_);
             if (ra_st_) cudaStreamDestroy(ra_st_);
+            if (m_.guarded_h()) m_.guarded_h()->detach(stream_);
             if (stream_) cudaStreamDestroy(stream_);
             sc_.reset();
         }
@@ -472,7 +475,14 @@ public:
             err = "out of device memory for the forward scratch";
             return false;
         }
-        return make_bufs(sc.dec, kMaxWindow, err);
+        if (!make_bufs(sc.dec, kMaxWindow, err)) return false;
+        if (sc.device == m_.device()) {
+            try {
+                if (!m_.guarded_h()) m_.guarded_h() = std::make_shared<GuardedH>(m_, stream_);
+                sc.guarded_h = m_.guarded_h();
+            } catch (const GuardedHFailure& e) { err = std::string("H startup: ")+e.what(); return false; }
+        }
+        return true;
     }
 
     // The session's pointers into the shared scratch.
@@ -1311,7 +1321,14 @@ protected:
 
 public:
 
+    void diagnostic_request_begin() noexcept override { if (m_.guarded_h()) m_.guarded_h()->request_begin(); }
+    void diagnostic_request_end(int flow, const char* name, bool incomplete) noexcept override {
+        if (m_.guarded_h()) m_.guarded_h()->request_end(flow,name,incomplete,big_.rows,lent_,ring_ != nullptr);
+    }
+    bool h_text_prefill_ = false;
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+      try {
+        struct HScope { bool& value; bool prior; explicit HScope(bool& v):value(v),prior(v){value=true;} ~HScope(){value=prior;} } h_scope(h_text_prefill_);
         const core::OnDevice on(m_.device());
         std::string err;
         struct EndCall { Session& s; ~EndCall() { s.set_card(0); } } end_call{*this};   // the engine is served from card 0
@@ -1330,6 +1347,7 @@ public:
                 return {grow_failed_ ? model::Status::Refused : model::Status::Error, "hy4flash: " + err};
         }
         if (!open_prompt_both(std::max(r.total_tokens, r.n_tokens), err)) return {model::Status::Error, "hy4flash: " + err};
+        if (m_.guarded_h()) m_.guarded_h()->bind(stream_);
         if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
         const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
         struct NextDrain {
@@ -1377,6 +1395,14 @@ public:
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the prompt failed"};
         if (!r.more) release_prompt();
         return {};
+      } catch (const GuardedHFailure& e) {
+        const core::OnDevice on(m_.device());
+        settle_early(); ring_join(); drain_prefetch(); drain_next_engram();
+        std::string drain_error; (void)join_moe(drain_error);
+        if (stream_) cudaStreamSynchronize(stream_);
+        release_prompt();
+        return {model::Status::Error, std::string("hy4flash guarded H fatal: ")+e.what()};
+      }
     }
 
     // ---- [vision] images (vision.hpp, vision_encoder.hpp) ------------------------------------------------------------------
@@ -2052,9 +2078,11 @@ private:
     }
 
     // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
-    void gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
+    void gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R, HCaller hcaller=HCaller::None, int hlayer=-1) {
         namespace mmq = basalt::prefill::mmq;
         namespace q8 = basalt::prefill::q8;
+        if (hcaller != HCaller::None && (win(R) || w->q8_planes || !mmq::built() || !mmq::fits(w->type,n_out)))
+            m_.guarded_h()->excluded(hcaller,h_text_prefill_,win(R));
         if (!win(R) && q8_ok(w, n_in, n_out, R)) {
             const int max_r = q8_max_rows(n_in);
             uint16_t* sc_t = q8_sc_get(w, n_in, n_out);
@@ -2070,6 +2098,7 @@ private:
             if (loaded_.insert({(int) w->type + 100 * card_, n_out}).second) mmq::load(w->type, n_out);
             for (int r0 = 0; r0 < R; r0 += arows_) {
                 const int nb = std::min(arows_, R - r0);
+                if (hcaller != HCaller::None && m_.guarded_h()->product(hcaller,hlayer,w,x+(size_t)r0*n_in,y+(size_t)r0*n_out,n_in,n_out,nb,h_text_prefill_,stream_)) continue;
                 mmq::quantize(x + (size_t) r0 * n_in, nullptr, mmq_xq_, w->type, n_in, n_in, nb, stream_);
                 mmq::Product p;
                 p.w = w->ptr;
@@ -2155,7 +2184,7 @@ private:
         xq_n_q8p_ = false;
         if (win(R)) bk::native_quantize_q8_1(xn_, xq_n_, g_.n_embd, R, stream_);
     }
-    void gemm_n(const DevTensor* w, float* y, int n_out, int R) {
+    void gemm_n(const DevTensor* w, float* y, int n_out, int R, HCaller hcaller=HCaller::None, int hlayer=-1) {
         namespace mmq = basalt::prefill::mmq;
         namespace q8 = basalt::prefill::q8;
         if (!win(R)) {
@@ -2171,16 +2200,20 @@ private:
             }
             if (R <= arows_ && xq_xn_ && !w->q8_planes && mmq::built() && mmq::fits(w->type, n_out)) {
                 if (loaded_.insert({(int) w->type + 100 * card_, n_out}).second) mmq::load(w->type, n_out);
-                if (xq_n_type_ != w->type) {
+                const bool h_cache_miss = xq_n_type_ != w->type;
+                if (h_cache_miss) {
                     mmq::quantize(xn_, nullptr, xq_xn_, w->type, g_.n_embd, g_.n_embd, R, stream_);
                     xq_n_type_ = w->type;
                     xq_n_q8p_ = false;
                 }
+                if (hcaller != HCaller::None && m_.guarded_h()->product(hcaller,hlayer,w,xn_,y,g_.n_embd,n_out,R,h_text_prefill_,stream_,h_cache_miss)) return;
                 gemm_mmq_q8(w, xq_xn_, y, g_.n_embd, n_out, R);
                 return;
             }
-            return gemm(w, xn_, y, g_.n_embd, n_out, R);
+            if (hcaller != HCaller::None) m_.guarded_h()->excluded(hcaller,h_text_prefill_,false);
+            return gemm(w, xn_, y, g_.n_embd, n_out, R); // no tag propagation into fallback
         }
+        if (hcaller != HCaller::None) m_.guarded_h()->excluded(hcaller,h_text_prefill_,true);
         if (w->q8_planes) q8p_mmvq(w, xq_n_, y, g_.n_embd, n_out, R);
         else bk::native_mmvq(w->type, w->ptr, xq_n_, y, g_.n_embd, n_out, R, stream_);   // a batch window's in tiles of 8 columns
     }
@@ -2505,7 +2538,7 @@ private:
         if (!(phases & kOutput)) return true;
         heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
         if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
-        if (!gate_done) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R);   // xn_ as the query phase quantized it
+        if (!gate_done) gemm_n(T(l, "attn_gate.weight"), gate_, H * g_.v_dim, R, HCaller::AttentionGate, l);   // xn_ as the query phase quantized it
         const DevTensor* wout = T(l, "attn_output.weight");
         if (!win(R) && !diag(l) && R <= arows_ && q8_ok(wout, H * g_.v_dim, E, R)) {
             namespace q8 = basalt::prefill::q8;
@@ -2515,7 +2548,7 @@ private:
         } else {
             mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
             if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
-            gemm(wout, vout_, attn_raw_, H * g_.v_dim, E, R);
+            gemm(wout, vout_, attn_raw_, H * g_.v_dim, E, R, HCaller::AttentionOutput, l);
         }
         if (phases & kRaw) return true;
         bk::rms_norm_rows(attn_raw_, F(l, "post_attention_norm.weight"), attn_, R, E, g_.rms_eps, stream_);
@@ -3584,7 +3617,7 @@ private:
         }
         if (diag(l)) dump("moe_lat-" + std::to_string(l), lat_out_, (int64_t) R * L);
         if (diag(l)) dump("xlat-" + std::to_string(l), xlat_, (int64_t) R * L);
-        if (fuse_tail) gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
+        if (fuse_tail) gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R, HCaller::RoutedFused, l);
         else moe_tail(l, R);
         return true;
     }
@@ -3694,7 +3727,7 @@ private:
         }
     }
     void moe_tail(int l, int R) {
-        gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R);
+        gemm(T(l, "ffn_routed_up.weight"), lat_out_, moe_out_, g_.n_latent, g_.n_embd, R, HCaller::RoutedTail, l);
         add_vectors(moe_out_, sh_, mlp_, R * g_.n_embd, stream_);
     }
 

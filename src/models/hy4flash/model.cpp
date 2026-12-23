@@ -5,6 +5,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
+#include "guarded_h.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/ggml/ggml.h"
@@ -75,6 +76,7 @@ size_t Hy4Model::expert_stride() const {
 }
 
 Hy4Model::~Hy4Model() {
+    if (guarded_h_) guarded_h_->invalidate();
     {
         const core::OnDevice on(card_device(head_card()));
         dfly_.reset();
@@ -94,6 +96,7 @@ Hy4Model::~Hy4Model() {
             shared_tier_[(size_t) c].h_rows = nullptr;
         }
     }
+    guarded_h_.reset(); // H handle/workspace die before their certified weights.
     for (auto& [name, t] : dev_) {
         void* p = t.q8_planes_base ? (t.q8_planes_row0 == 0 ? t.q8_planes_base : nullptr) : t.ptr;
         if (p) {
@@ -616,6 +619,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
 }
 
 model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
+    if (guarded_h_) guarded_h_->invalidate();
     const core::OnDevice on(device_);
     std::string err;
     {   // Repack eligible 2D Q8_0 dense projections in-place to wgemm::q8_planes (0 extra persistent VRAM) for
@@ -732,6 +736,8 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
         OnDevice here(card_device(head_card()));
         if (!dfly_->pack_screen(nullptr, err)) return {model::Status::Error, "hy4flash: " + err};
     }
+    try { if (guarded_h_) guarded_h_->attach(*this); }
+    catch (const GuardedHFailure& e) { return {model::Status::Error, std::string("hy4flash H startup: ")+e.what()}; }
     return {};
 }
 

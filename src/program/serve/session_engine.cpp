@@ -1918,8 +1918,15 @@ private:
 };
 
 Flow SessionRuntime::run_request() {
+    auto& observed = session();
+    observed.diagnostic_request_begin();
+    struct End { basalt::model::ModelSession& s; bool done=false; ~End(){if(!done)s.diagnostic_request_end(-1,"exception",true);} } end{observed};
     SessionRequest request(*this);
-    return request.execute();
+    const Flow flow=request.execute();
+    const char* name=flow==Flow::next?"next":flow==Flow::error?"error":flow==Flow::quit?"quit":"proceed";
+    observed.diagnostic_request_end(static_cast<int>(flow),name,flow!=Flow::next);
+    end.done=true;
+    return flow;
 }
 
 // Slot `b` preempted: its cells to RAM and its pool pages back (swap preemption); false when they could not be saved.
