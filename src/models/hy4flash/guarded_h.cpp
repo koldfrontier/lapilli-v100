@@ -1,3 +1,4 @@
+#include <climits>
 #include "guarded_h.hpp"
 #include "guarded_h_host.hpp"
 #include "hy4_hgemm_r8_adapter.hpp"
@@ -14,11 +15,14 @@
 
 namespace basalt::models::hy4flash {
 namespace {
-constexpr size_t MiB=1ull<<20, Persistent=70*MiB, Temporary=243*MiB;
+constexpr size_t MiB=1ull<<20, Persistent=134*MiB, Temporary=307*MiB;
 constexpr int MaxLayers=64, Callers=4, Widths=2;
 constexpr const char* Suffix[Callers]={"ffn_routed_up.weight","ffn_routed_up.weight","attn_output.weight","attn_gate.weight"};
 constexpr const char* Family[Callers]={"routed_up","routed_up","attention_output","attention_gate"};
-constexpr int Ks[Callers]={1536,1536,8192,3072}, Ns[Callers]={3072,3072,3072,16384};
+bool selected_shape(int caller,const std::vector<uint64_t>& shape){
+    return shape.size()==2 && shape[0]<=uint64_t(INT_MAX) && shape[1]<=uint64_t(INT_MAX)
+        && hhost::selected(caller,int(shape[0]),int(shape[1]));
+}
 std::atomic<uint64_t> generations{1};
 void ck(cudaError_t e,const char* where){if(e!=cudaSuccess)throw GuardedHFailure(std::string(where)+": "+cudaGetErrorString(e));}
 void bc(cublasStatus_t e){if(e!=CUBLAS_STATUS_SUCCESS)throw GuardedHFailure("H cuBLAS status "+std::to_string(int(e)));}
@@ -93,9 +97,10 @@ struct GuardedH::Impl {
         guard=std::make_unique<hy4_r9::Guard>((hy4_r9::Status*)status.p,(hy4_r9::Status*)host_status.p,event);
         bind_stream(s);
         {
-            Buffer input,weights,output;input.alloc(64*MiB);weights.alloc(51*MiB);output.alloc(128*MiB);
-            ck(cudaMemsetAsync(input.p,0,64*MiB,s),"H prewarm X");ck(cudaMemsetAsync(weights.p,0,51*MiB,s),"H prewarm W");
-            const hy4_r8::Shape shapes[]={{1536,3072,2048},{3072,16384,2048},{8192,3072,2047},{1536,3072,2047},{3072,16384,2047},{8192,3072,2048}};
+            Buffer input,weights,output;input.alloc(128*MiB);weights.alloc(51*MiB);output.alloc(128*MiB);
+            ck(cudaMemsetAsync(input.p,0,128*MiB,s),"H prewarm X");ck(cudaMemsetAsync(weights.p,0,51*MiB,s),"H prewarm W");
+            const hy4_r8::Shape shapes[]={{1536,3072,2048},{3072,16384,2048},{8192,3072,2047},{1536,3072,2047},{3072,16384,2047},{8192,3072,2048},
+                                          {16384,3072,2047},{16384,3072,2048}};
             for(int i=0;i<3;++i){for(auto shape:shapes){if(!guard->inspect((float*)input.p,uint64_t(shape.k)*shape.t,s).clean())throw GuardedHFailure("H prewarm guard");
                     if(!adapter->product(shape,weights.p,(float*)input.p,(float*)output.p,shape.n))throw GuardedHFailure("H prewarm admission");ck(cudaGetLastError(),"H prewarm kernels");}
                 ck(cudaStreamSynchronize(s),"H prewarm pass");pass[i]=free_bytes();peak=std::max(peak,before>=pass[i]?before-pass[i]:size_t(0));}
@@ -111,8 +116,10 @@ struct GuardedH::Impl {
     void invalidate()noexcept{attached=false;for(auto&c:certs)c.live=false;if(allocation_generation!=UINT64_MAX)++allocation_generation;else{poisoned=true;valid=false;}}
     void certificate(const DevTensor*t,int layer,int caller){
         const auto start=std::chrono::steady_clock::now();uint64_t scanned=0;
-        const int k=Ks[caller],n=Ns[caller];uint64_t logical=uint64_t(k/32)*34*n;
-        if(!t||!t->ptr||t->type!=8||t->q8_planes||t->q8_planes_base||t->device!=device||t->shape.size()!=2||
+        if(!t||!t->ptr||t->shape.size()!=2||t->shape[0]>uint64_t(INT_MAX)||t->shape[1]>uint64_t(INT_MAX))
+            throw GuardedHFailure("H selected weight metadata");
+        const int k=int(t->shape[0]),n=int(t->shape[1]);uint64_t logical=uint64_t(k/32)*34*n;
+        if(!hhost::selected(caller,k,n)||t->type!=8||t->q8_planes||t->q8_planes_base||t->device!=device||
             t->shape[0]!=uint64_t(k)||t->shape[1]!=uint64_t(n)||t->bytes<logical)throw GuardedHFailure("H selected weight metadata");
         for(const auto&c:certs)if(c.tensor==t)return;
         Cert c;c.tensor=t;c.allocation=t->ptr;c.capacity=t->bytes;c.logical=logical;c.layer=layer;c.caller=caller;
@@ -139,7 +146,7 @@ struct GuardedH::Impl {
             if(comma)o<<',';comma=true;o<<"{\"layer\":"<<l<<",\"caller\":"<<c<<",\"family\":\""<<Family[c]<<"\",\"tensor\":\"blk."<<l<<'.'<<Suffix[c]
             <<"\",\"K\":"<<(t->shape.empty()?0:t->shape[0])<<",\"N\":"<<(t->shape.size()<2?0:t->shape[1])<<",\"type\":"<<t->type
             <<",\"native\":"<<(!t->q8_planes&&!t->q8_planes_base?"true":"false")<<",\"device\":"<<t->device<<",\"logical_bytes\":"<<(t->type==8&&t->shape.size()==2&&t->shape[0]%32==0?(t->shape[0]/32)*34*t->shape[1]:0)
-            <<",\"selected\":"<<(t->shape.size()==2&&t->shape[0]==uint64_t(Ks[c])&&t->shape[1]==uint64_t(Ns[c])&&t->type==8&&!t->q8_planes&&!t->q8_planes_base&&t->device==device?"true":"false")
+            <<",\"selected\":"<<(selected_shape(c,t->shape)&&t->type==8&&!t->q8_planes&&!t->q8_planes_base&&t->device==device?"true":"false")
             <<",\"capacity_bytes\":"<<t->bytes<<'}';}
         o<<"],\"certificates\":[";comma=false;for(const auto&c:certs){if(comma)o<<',';comma=true;
             o<<"{\"layer\":"<<c.layer<<",\"caller\":"<<c.caller<<",\"logical_bytes\":"<<c.logical<<",\"sha256\":\""<<c.digest
@@ -158,7 +165,7 @@ void GuardedH::invalidate()noexcept{p_->invalidate();}
 void GuardedH::attach(const Hy4Model&m){auto&p=*p_;try{const core::OnDevice on(p.device);p.certs.clear();const auto certificate_start=std::chrono::steady_clock::now();
     if(p.enabled){ck(cudaDeviceSynchronize(),"H materialization drain");for(int l=0;l<p.layers;++l)for(int c:{0,2,3}){
         const DevTensor*t=m.tensor(l,Suffix[c]);
-        if(t && t->shape.size()==2 && t->shape[0]==uint64_t(Ks[c]) && t->shape[1]==uint64_t(Ns[c]) &&
+        if(t && selected_shape(c,t->shape) &&
            t->type==8 && !t->q8_planes && !t->q8_planes_base && t->device==p.device) p.certificate(t,l,c);}}
     if(p.enabled){for(const auto& c:p.certs)p.add(p.certificate_bytes,c.logical);p.certificate_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-certificate_start).count();}
     p.attached=true;p.startup(m);

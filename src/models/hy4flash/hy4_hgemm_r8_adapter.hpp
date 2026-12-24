@@ -13,12 +13,12 @@
 
 namespace hy4_r8 {
 constexpr size_t MiB = 1024 * 1024;
-constexpr size_t X_BYTES = 32 * MiB, W_BYTES = 32 * MiB, WORK_BYTES = 4 * MiB;
+constexpr size_t X_BYTES = 64 * MiB, W_BYTES = 64 * MiB, WORK_BYTES = 4 * MiB;
 constexpr int SLICE = 2048, ALGO = 104, Q8 = 8;
 struct Shape { int k, n, t; };
 inline bool eligible(Shape s, int type=Q8, bool native=true, bool contiguous=true) {
     return type==Q8 && native && contiguous && s.t>96 && s.t<=2048 &&
-        s.k>0 && s.k<=8192 && s.k%64==0 && s.n>0 && s.n%128==0;
+        s.k>0 && s.k<=16384 && s.k%64==0 && s.n>0 && s.n%128==0;
 }
 inline void blas(cublasStatus_t status) {
     if (status!=CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cuBLAS status "+std::to_string(int(status)));

@@ -72,7 +72,7 @@ public:
 inline bool metadata_valid(const Binding&b,int64_t t,uint64_t x_capacity,uint64_t y_capacity,int64_t ld){
     uint64_t wb=0,xb=0,yb=0;
     return b.allocation&&uintptr_t(b.allocation)%2==0&&b.type==8&&b.native&&b.contiguous&&b.layout==1&&b.device>=0&&
-      t>=97&&t<=2048&&b.k>0&&b.k<=8192&&b.k%64==0&&b.n>0&&b.n<=16384&&b.n%128==0&&ld>=b.n&&ld<=std::numeric_limits<int>::max()&&
+      t>=97&&t<=2048&&b.k>0&&b.k<=16384&&b.k%64==0&&b.n>0&&b.n<=16384&&b.n%128==0&&ld>=b.n&&ld<=std::numeric_limits<int>::max()&&
       logical_size(b.k,b.n,wb)&&wb<=b.capacity&&multiply(uint64_t(t),uint64_t(b.k)*4,xb)&&xb<=x_capacity&&
       multiply(uint64_t(t),uint64_t(ld),yb)&&multiply(yb,4,yb)&&yb<=y_capacity;
 }

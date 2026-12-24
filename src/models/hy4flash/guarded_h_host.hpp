@@ -20,10 +20,14 @@
 extern char **environ;
 namespace basalt::models::hy4flash::hhost {
 inline bool enabled(const char* s) { return s && std::strcmp(s,"1")==0; }
+inline bool selected(int caller,int k,int n) {
+    return ((caller==0||caller==1)&&k==1536&&n==3072) ||
+           (caller==2&&(k==8192||k==16384)&&n==3072) ||
+           (caller==3&&k==3072&&n==16384);
+}
 inline bool shape(int caller,int k,int n,int t) {
     if(t!=2047 && t!=2048)return false;
-    return ((caller==0||caller==1)&&k==1536&&n==3072) ||
-           (caller==2&&k==8192&&n==3072) || (caller==3&&k==3072&&n==16384);
+    return selected(caller,k,n);
 }
 inline bool add(uint64_t& a,uint64_t b=1) { if(b>UINT64_MAX-a)return false;a+=b;return true; }
 struct WeightCounts {
