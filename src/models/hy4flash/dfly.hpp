@@ -296,6 +296,8 @@ bool dfly_draft_loop(int n, int32_t anchor,
 bool dfly_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o);
 /// With the pack's `dfly` section present --spec defaults to the whole block (6), else 0; a --spec of 2 or more without a
 /// drafter or an oracle file is dropped with a warning.
+/// Prompt lookup defaults to eight rows. Without lookup, default to the pack's whole block
+/// (six rows for DFly2, eight for DFly2.1) or zero if there is no drafter.
 void dfly_finish_flags(program::CommonOptions& o);
 
 }  // namespace basalt::models::hy4flash

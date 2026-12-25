@@ -6,6 +6,7 @@
 
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
+#include "model_file_fixture.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -267,6 +268,30 @@ void test_flags() {
     CHECK(!dfly_parse_flag("--unknown", args, o));
     // no pack: with --suffix-draft 0 a given --spec without an oracle is dropped, none stays 0; with prompt lookup on it opens
     // at kDflyMaxWindow; (Lapilli) without --suffix-draft the lookup stays off (plain decode without a pack)
+
+    core::fixture::TempDir dir;
+    const auto current = core::fixture::write_model(dir.path / "hy41.basalt",
+        {{"meta", R"({"dfly2":{"logit_correction_rank":128}})"}, {"dfly", "weights"}});
+    const auto original = core::fixture::write_model(dir.path / "hy4.basalt",
+        {{"meta", R"({"dfly2":{"layers":5}})"}, {"dfly", "weights"}});
+    const auto target = core::fixture::write_model(dir.path / "target.basalt", {{"meta", "{}"}});
+    const auto window = [](const std::string& path, int lookup, int spec = -1) {
+        program::CommonOptions o;
+        o.model = path;
+        o.suffix_draft = lookup;
+        if (spec >= 0) { o.spec_given = true; o.spec = spec; }
+        dfly_finish_flags(o);
+        return o.spec;
+    };
+    CHECK(window(current, 0) == 8);
+    CHECK(window(original, 0) == 6);
+    CHECK(window(target, 0) == 0);
+    CHECK(window(current, 1) == 8);
+    CHECK(window(original, 1) == 8);
+    CHECK(window(current, 0, 4) == 4);
+    CHECK(window(current, 0, 0) == 0);
+
+    // no pack: with --suffix-draft 0 a given --spec without an oracle is dropped, none stays 0; with prompt lookup on it opens at kDflyMaxWindow
     program::CommonOptions p;
     p.spec = 6;
     p.spec_given = true;
