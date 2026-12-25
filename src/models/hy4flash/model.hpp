@@ -11,6 +11,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
@@ -40,7 +41,9 @@ struct DevTensor {
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
-constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
+/// What a card's KV pool leaves beside the reserve: the kernel modules and graphs still to load (512 MiB) and a prompt
+/// chunk's buffers (1 GiB).
+constexpr uint64_t kPoolKeep = (512ull << 20) + (1ull << 30);
 constexpr int kBatchRows = 64;  // the widest batch window: the slots' windows side by side, one slot's at least a row
 /// Rows of the batch windows of `sessions` sessions (model::batch_window_rows).
 constexpr int window_rows(int sessions) { return model::batch_window_rows(sessions, kMaxWindow, kBatchRows); }
