@@ -1632,6 +1632,16 @@ public:
         }
         return out;
     }
+
+    double off_card_expert_share() const override {
+        const int64_t total = (int64_t) (g_.n_layers - g_.n_dense) * g_.n_expert;
+        if (total <= 0 || !tier_of(0)) return 0.0;
+        // Each split tier counts its own layers. A peer tier already includes the other card.
+        int64_t resident = 0;
+        for (const core::ExpertTier* t : {tier_of(0), split_ ? tier_of(1) : nullptr})
+            if (t) resident += t->gpu_slots();
+        return std::clamp((double) (total - resident) / (double) total, 0.0, 1.0);
+    }
     // the conversation's memory as its pools back it now
     int64_t kv_bytes() const override {
         uint64_t n = 0;
