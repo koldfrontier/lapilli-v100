@@ -279,6 +279,7 @@ void test_flags() {
         program::CommonOptions o;
         o.model = path;
         o.suffix_draft = lookup;
+        o.suffix_draft_given = true;
         if (spec >= 0) { o.spec_given = true; o.spec = spec; }
         dfly_finish_flags(o);
         return o.spec;
