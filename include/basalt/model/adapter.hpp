@@ -195,6 +195,9 @@ struct PrefillRequest {
 class ModelSession {
 public:
     virtual ~ModelSession() = default;
+    // Optional bounded diagnostics outside measured prompt work. Other models are unchanged.
+    virtual void diagnostic_request_begin() noexcept {}
+    virtual void diagnostic_request_end(int, const char*, bool) noexcept {}
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute

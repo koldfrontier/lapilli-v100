@@ -1,3 +1,4 @@
+#include <cstdio>  // optional HY4 planner diagnostic
 // src/core/expert_tier.cpp - the routed-expert tiers.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
@@ -513,9 +514,38 @@ int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64
     if (rates_.empty()) return 0;
     const prefill::ShareRates& r = rates_[(size_t) layer];
     const double lead = r.sm_hz0 > 0 ? (double) tokens * pre_route_cycles / r.sm_hz0 : 0;
-    return prefill::peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, (double) s_.layers[(size_t) layer].blob_bytes,
+    // Opt-in for the Hy4 ring plan only. Unringed calls pass tokens=0. The mapped
+    // per-pair activation path (ACT_COPY=0) needs a different transfer model.
+    static const bool token_price = [] {
+        const char* opt = std::getenv("BASALT_HY4_TOKEN_PRICE");
+        const char* copy = std::getenv("BASALT_PEER_ACT_COPY");
+        return opt && std::strcmp(opt, "1") == 0 && !(copy && copy[0] == '0');
+    }();
+    const bool sums = token_price && tokens > 0 && s_.share_combine && s_.name == "hy4flash";
+    const double out = sums && s_.share_sums16 ? 2.0 * s_.n_embd + 4.0 : 4.0 * s_.n_embd;
+    const auto plan = prefill::peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, (double) s_.layers[(size_t) layer].blob_bytes,
                               (double) (prefill::mmq::q8_bytes(2, s_.n_embd) - prefill::mmq::q8_bytes(1, s_.n_embd)),
-                              4.0 * (double) s_.n_embd, lead);
+                              out, lead, -1.0, sums ? tokens : 0);
+    static const bool trace = [] { const char* e = std::getenv("BASALT_HY4_PLAN_TRACE"); return e && std::strcmp(e, "1") == 0; }();
+    if (trace && tokens > 0 && s_.name == "hy4flash") {
+        // CPU-side diagnostic only: once per layer/width per process, no GPU synchronization.
+        static thread_local std::vector<unsigned long long> seen;
+        const auto key = ((unsigned long long) (unsigned int) layer << 32) | (unsigned int) tokens;
+        bool known = false;
+        for (const auto x : seen) if (x == key) known = true;
+        if (!known) {
+            seen.push_back(key);
+            const auto baseline = prefill::peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows,
+                (double) s_.layers[(size_t) layer].blob_bytes,
+                (double) (prefill::mmq::q8_bytes(2, s_.n_embd) - prefill::mmq::q8_bytes(1, s_.n_embd)),
+                4.0 * s_.n_embd, lead);
+            std::fprintf(stderr, "HY4_PLAN layer=%d tokens=%d enabled=%d combine=%d sums16=%d link0=%.9g link1=%.9g rows0=%.9g rows1=%.9g chosen=%d baseline=%d ram_experts=%zu main_rows=%lld peer_rows=%lld\n",
+                layer, tokens, (int) sums, (int) s_.share_combine, (int) s_.share_sums16,
+                r.link0, r.link1, r.rows0, r.rows1, plan.take, baseline.take, ram_rows.size(),
+                (long long) main_rows, (long long) peer_rows);
+        }
+    }
+    return plan.take;
 }
 
 // Second card `card`'s prompt share takes its buffers before the card's slots are sized, and the prices of its layers.

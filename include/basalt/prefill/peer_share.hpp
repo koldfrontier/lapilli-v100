@@ -174,7 +174,7 @@ struct SharePlan {
 };
 inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
                            int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0,
-                           double peer_blob = -1.0) {
+                           double peer_blob = -1.0, int combined_tokens = 0) {
     // Non-positive rates: nothing is taken and no `t` is computed, so every field is 0 - including `none_seconds`,
     // which would be the `k = N` corner's time had the loop run.
     if (r.link0 <= 0 || r.link1 <= 0 || r.rows0 <= 0 || r.rows1 <= 0) return {0, 0, 0};
@@ -188,8 +188,12 @@ inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_
     for (size_t k = 0; k <= N; ++k) {
         if (k > 0) taken += ram_rows[k - 1];
         const int64_t p_rows = peer_rows + taken, m_rows = main_rows + (all - taken);
-        const double m_bytes = main_bytes + (double) (N - k) * blob + (double) p_rows * out_row;
-        const double p_bytes = (double) k * (peer_blob < 0.0 ? blob : peer_blob) + (double) p_rows * (in_row + out_row);
+        // Combined Hy4 sends the whole chunk's quantized activations and one sum per token
+        // when the peer has work. Only the products scale with assignments. As in the
+        // original model, omit small routing tables and price the main link on return.
+        const double wire_rows = combined_tokens > 0 ? (p_rows > 0 ? combined_tokens : 0) : (double) p_rows;
+        const double m_bytes = main_bytes + (double) (N - k) * blob + wire_rows * out_row;
+        const double p_bytes = (double) k * (peer_blob < 0.0 ? blob : peer_blob) + wire_rows * (in_row + out_row);
         const double t = std::max(std::max(m_bytes / r.link0 - lead, (double) m_rows / r.rows0),
                                   std::max(p_bytes / r.link1, (double) p_rows / r.rows1));
         if (k == 0 || t < best_t) {
